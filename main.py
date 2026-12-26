@@ -1,191 +1,193 @@
 #!/usr/bin/env python3
-"""Exact fastest solver for the sliding 15-puzzle (program/v1 harness).
+"""Exact 15-puzzle solver: A* with disjoint pattern-database heuristics.
 
-Method: A* search guided by additive (disjoint) pattern databases.
+Reads the single file in /input (1-14 boards, each 4 lines of 4 ints,
+0 = blank) and writes the optimal move count of every board, one per
+line, to /output/<input-stem>.out.
 
-Two partitions of the 15 tiles into three groups of five are stored in
-table.txt (base64 of an LZMA stream, six tables of 16**5 bytes):
+Heuristic: two tile partitions (A: row bands, C: blocks), each split
+into three disjoint 5-tile groups with a precomputed pattern database
+in table.txt (base64 LZMA stream, six 16**5-byte tables, A then C).
+Each board is read four ways -- A, C, and the diagonal reflection of
+each -- and h is the max of the four group sums.  Every reading is
+admissible, so A* returns the exact optimum when the goal is popped.
 
-  A: [1 2 3 4 5] [6 7 8 9 10] [11 12 13 14 15]
-  C: [1 2 5 6 3] [4 8 7 11 12] [9 10 13 14 15]
-
-For one group, the table entry indexed by the five tile positions
-(four bits each) is the fewest moves of that group's tiles that bring
-them home, with the blank free to start anywhere (the minimum over
-blank positions of the blank-aware pattern database).  Every real
-move slides exactly one tile, which belongs to exactly one group of
-a partition, so the sum over the three groups never overshoots the
-true number of moves: it is an admissible heuristic.
-
-Each stored partition is read two ways.  Besides the board as given,
-the board reflected across the main diagonal is read with the same
-tables: the reflection fixes the blank's home corner, relabelling
-each tile by the tile whose home is the reflected home square turns
-the reflected board into an ordinary board with the same optimal
-solution length, and its pattern-table sum is therefore also a lower
-bound for the original board.  The heuristic is the maximum of the
-four readings (A, reflected A, C, reflected C), still admissible.
-
-A* expands states in order of f = g + h (ties broken towards larger
-g), keeps the best known g for every state it has generated, and
-stops only when the solved board is taken from the priority queue,
-so the reported g is proven optimal.  No clock, no randomness, no
-cutoff of any kind is used anywhere.
+Standard library only; deterministic (no randomness, no clocks).
 """
 
 import base64
 import heapq
 import lzma
 import os
+import sys
 
-# Partitions whose tables are stored, in table.txt order.
-PARTITIONS = (
-    ((1, 2, 3, 4, 5), (6, 7, 8, 9, 10), (11, 12, 13, 14, 15)),
-    ((1, 2, 5, 6, 3), (4, 8, 7, 11, 12), (9, 10, 13, 14, 15)),
-)
+# Tile partitions: three disjoint 5-tile groups each, covering 1..15.
+PART_A = ((1, 2, 3, 4, 5), (6, 7, 8, 9, 10), (11, 12, 13, 14, 15))
+PART_C = ((1, 2, 5, 6, 3), (4, 8, 7, 11, 12), (9, 10, 13, 14, 15))
+TABLE_SIZE = 16 ** 5          # one byte per 5-tile placement
+NUM_TABLES = 6                # A x3 then C x3, in table.txt order
+GOAL_PACK = sum(t << (4 * (t - 1)) for t in range(1, 16))
 
-# Transposed square index: TR[4*r + c] = 4*c + r.
+# Diagonal reflection: position p -> TR[p]; tile t -> TM[t] after
+# transposing the board and relabelling so the goal stays standard.
 TR = tuple((p % 4) * 4 + p // 4 for p in range(16))
-# Tile relabelling for the diagonal reflection: tile t (home t-1)
-# becomes the tile whose home is the reflected square.
-TM = tuple([0] + [TR[t - 1] + 1 for t in range(1, 16)])
+TM = (0,) + tuple(TR[t - 1] + 1 for t in range(1, 16))
 
-# Neighbours of each square.
-NB = (
-    (1, 4), (0, 2, 5), (1, 3, 6), (2, 7),
-    (0, 5, 8), (1, 4, 6, 9), (2, 5, 7, 10), (3, 6, 11),
-    (4, 9, 12), (5, 8, 10, 13), (6, 9, 11, 14), (7, 10, 15),
-    (8, 13), (9, 12, 14), (10, 13, 15), (11, 14),
-)
+# MOVES[b]: cells the blank at b can swap with (up/down/left/right).
+MOVES = tuple(
+    tuple(q for q in (b - 4, b + 4, b - 1, b + 1)
+          if 0 <= q < 16 and abs(q % 4 - b % 4) + abs(q // 4 - b // 4) == 1)
+    for b in range(16))
 
-GOAL = sum(t << (4 * (t - 1)) for t in range(1, 16))
+
+def _build_updates():
+    """UPDATES[t]: per reading, (group slot 0..11, nibble shift, reflected).
+
+    Moving tile t changes exactly one group index per reading.
+    In a reflected reading t drives the digit of group tile TM[t].
+    """
+    updates = [[] for _ in range(16)]
+    for reading, part in enumerate((PART_A, PART_C, PART_A, PART_C)):
+        reflected = reading >= 2
+        for g, group in enumerate(part):
+            for i, tile in enumerate(group):
+                mover = TM[tile] if reflected else tile
+                updates[mover].append((reading * 3 + g, 4 * i, reflected))
+    return tuple(tuple(u) for u in updates)
+
+
+UPDATES = _build_updates()
+# Reading r sums tables (r % 2) * 3 .. +2 over index slots r*3 .. r*3+2.
+READING_TABLES = ((0, 1, 2), (3, 4, 5), (0, 1, 2), (3, 4, 5))
+
+
+def heuristic(tables, idx):
+    """Max over the four readings of the three group table values."""
+    best = 0
+    for r in range(4):
+        t0, t1, t2 = READING_TABLES[r]
+        s = r * 3
+        v = tables[t0][idx[s]] + tables[t1][idx[s + 1]] + tables[t2][idx[s + 2]]
+        if v > best:
+            best = v
+    return best
 
 
 def load_tables():
+    """Decode table.txt into a list of six bytes objects (A then C)."""
     here = os.path.dirname(os.path.abspath(__file__))
-    with open(os.path.join(here, "table.txt"), "rb") as fh:
+    for cand in (os.path.join(here, "table.txt"), "table.txt"):
+        if os.path.isfile(cand):
+            path = cand
+            break
+    else:
+        raise FileNotFoundError("table.txt not found next to main.py or cwd")
+    with open(path, "rb") as fh:
         raw = lzma.decompress(base64.b64decode(fh.read()))
-    step = 1 << 20
-    return tuple(raw[i * step:(i + 1) * step] for i in range(6))
+    if len(raw) != NUM_TABLES * TABLE_SIZE:
+        raise ValueError(
+            "table.txt decompressed to %d bytes, expected %d"
+            % (len(raw), NUM_TABLES * TABLE_SIZE))
+    return [raw[i * TABLE_SIZE:(i + 1) * TABLE_SIZE]
+            for i in range(NUM_TABLES)]
 
 
-TABLES = load_tables()
+def build_indices(pos):
+    """The 12 group indices for a board given tile -> position map pos.
 
-# Flatten the four readings into twelve groups.  Each group is a
-# table plus a spec of (original tile, index shift, reflected?) for
-# its five tiles.  For a reflected reading of a stored group G, the
-# index is built from the transposed positions of the pre-images of
-# G's tiles under the relabelling TM.
-GROUPS = []
-for part_index, partition in enumerate(PARTITIONS):
-    for reflected in (False, True):
-        for group_index, group in enumerate(partition):
-            table = TABLES[part_index * 3 + group_index]
-            if reflected:
-                spec = tuple(
-                    (TM[t], 4 * i, True) for i, t in enumerate(group))
-            else:
-                spec = tuple(
-                    (t, 4 * i, False) for i, t in enumerate(group))
-            GROUPS.append((table, spec))
-TABLE_OF = tuple(table for table, _ in GROUPS)
-
-# For every blank square, the moves out of it: (target square, its
-# nibble shift, per-tile index increments).  Sliding tile t from
-# square p into the blank changes exactly one group index in each
-# reading (the group holding t, resp. its pre-image); the increment
-# list holds (group, index increment, reading) for those groups.
-MOVES = []
-_tile_groups = [[] for _ in range(16)]
-for _gi, (_table, _spec) in enumerate(GROUPS):
-    for _t, _shift, _reflected in _spec:
-        _tile_groups[_t].append((_gi, _shift, _reflected))
-for _blank in range(16):
-    _moves = []
-    for _p in NB[_blank]:
-        _by_tile = [None] * 16
-        for _t in range(1, 16):
-            _lst = []
-            for _gi, _shift, _reflected in _tile_groups[_t]:
-                if _reflected:
-                    _delta = TR[_blank] - TR[_p]
-                else:
-                    _delta = _blank - _p
-                _lst.append((_gi, _delta << _shift, _gi // 3))
-            _by_tile[_t] = tuple(_lst)
-        _moves.append((_p, 4 * _p, tuple(_by_tile)))
-    MOVES.append(tuple(_moves))
-MOVES = tuple(MOVES)
-
-
-def solve(board):
-    """Fewest moves solving one board (list of 16 ints, 0 = blank)."""
-    pos = [0] * 16
-    for i, t in enumerate(board):
-        pos[t] = i
-    idx = [0] * 12
-    sums = [0] * 4
-    for reading in range(4):
-        total = 0
-        for gi in range(3):
-            table, spec = GROUPS[reading * 3 + gi]
+    Order: A groups, C groups, reflected A groups, reflected C groups.
+    Normal index digit i is pos[tile_i]; the reflected reading uses the
+    transposed position of tile TM[tile_i] (see notes.md section 3).
+    """
+    idx = []
+    for part in (PART_A, PART_C):
+        for group in part:
             v = 0
-            for t, shift, reflected in spec:
-                v |= (TR[pos[t]] if reflected else pos[t]) << shift
-            idx[reading * 3 + gi] = v
-            total += table[v]
-        sums[reading] = total
-    state = 0
-    for i, t in enumerate(board):
-        state |= t << (4 * i)
-    if state == GOAL:
-        return 0
-    heap = [(max(sums), 0, state, pos[0], idx, sums)]
-    seen = {state: 0}
-    seen_get = seen.get
-    push = heapq.heappush
-    pop = heapq.heappop
-    tables = TABLE_OF
-    moves = MOVES
-    goal = GOAL
-    while heap:
-        _f, neg_g, state, blank, idx, sums = pop(heap)
+            for i, t in enumerate(group):
+                v |= pos[t] << (4 * i)
+            idx.append(v)
+    for part in (PART_A, PART_C):
+        for group in part:
+            v = 0
+            for i, t in enumerate(group):
+                v |= TR[pos[TM[t]]] << (4 * i)
+            idx.append(v)
+    return tuple(idx)
+
+
+def solvable(cells):
+    """Parity test: inversions + blank row from bottom must be odd."""
+    tiles = [t for t in cells if t]
+    inv = sum(1 for i in range(15) for j in range(i + 1, 15)
+              if tiles[i] > tiles[j])
+    blank_row_from_bottom = 4 - cells.index(0) // 4
+    return (inv + blank_row_from_bottom) % 2 == 1
+
+
+def solve(tables, cells):
+    """Optimal move count for one board (list of 16 ints), -1 if unsolvable."""
+    if not solvable(cells):
+        return -1
+    pos = [0] * 16
+    pack = 0
+    for p, t in enumerate(cells):
+        pos[t] = p
+        pack |= t << (4 * p)
+    idx = build_indices(pos)
+    blank = pos[0]
+    open_heap = [(heuristic(tables, idx), 0, pack, blank, idx)]
+    best_g = {pack: 0}
+    while open_heap:
+        _f, neg_g, pack, blank, idx = heapq.heappop(open_heap)
         g = -neg_g
-        if seen_get(state, 999) < g:
-            continue
-        if state == goal:
-            return g
+        if g != best_g.get(pack):
+            continue                      # stale heap entry
+        if pack == GOAL_PACK:
+            return g                      # goal popped: g is optimal
         ng = g + 1
-        blank_shift = 4 * blank
-        for p, p_shift, by_tile in moves[blank]:
-            t = (state >> p_shift) & 15
-            nstate = state ^ (t << p_shift) ^ (t << blank_shift)
-            if seen_get(nstate, 999) <= ng:
+        for p in MOVES[blank]:
+            t = (pack >> (4 * p)) & 15
+            npack = pack - (t << (4 * p)) + (t << (4 * blank))
+            if best_g.get(npack, 1 << 30) <= ng:
                 continue
-            nidx = idx.copy()
-            nsums = sums.copy()
-            for gi, increment, reading in by_tile[t]:
-                old = idx[gi]
-                new = old + increment
-                nidx[gi] = new
-                nsums[reading] += tables[gi][new] - tables[gi][old]
-            seen[nstate] = ng
-            push(heap, (ng + max(nsums), -ng, nstate, p, nidx, nsums))
-    raise ValueError("unsolvable board")
+            best_g[npack] = ng
+            nidx = list(idx)
+            for slot, shift, reflected in UPDATES[t]:
+                if reflected:
+                    delta = TR[blank] - TR[p]
+                else:
+                    delta = blank - p
+                nidx[slot] += delta << shift
+            nidx = tuple(nidx)
+            heapq.heappush(
+                open_heap,
+                (ng + heuristic(tables, nidx), -ng, npack, p, nidx))
+    return -1                             # unreachable if solvable()
 
 
-def main():
-    names = os.listdir("/input")
+def main(argv=None):
+    names = sorted(n for n in os.listdir("/input")
+                   if os.path.isfile(os.path.join("/input", n)))
+    if len(names) != 1:
+        raise SystemExit("expected exactly one file in /input, got %r" % names)
     name = names[0]
-    with open(os.path.join("/input", name), "rb") as fh:
-        numbers = list(map(int, fh.read().split()))
-    answers = []
-    for start in range(0, len(numbers), 16):
-        answers.append(str(solve(numbers[start:start + 16])))
-    out_name = name[:-3] + ".out" if name.endswith(".in") else name + ".out"
-    with open(os.path.join("/output", out_name), "w") as fh:
-        fh.write("\n".join(answers) + "\n")
+    with open(os.path.join("/input", name)) as fh:
+        nums = [int(x) for x in fh.read().split()]
+    if not nums or len(nums) % 16 or not 1 <= len(nums) // 16 <= 14:
+        raise SystemExit("input must hold 1-14 boards of 16 ints, got %d ints"
+                         % len(nums))
+    boards = [nums[i:i + 16] for i in range(0, len(nums), 16)]
+    for cells in boards:
+        if sorted(cells) != list(range(16)):
+            raise SystemExit("board is not a permutation of 0..15: %r" % cells)
+    tables = load_tables()
+    answers = [solve(tables, cells) for cells in boards]
+    os.makedirs("/output", exist_ok=True)
+    stem = os.path.splitext(name)[0]
+    with open(os.path.join("/output", stem + ".out"), "w") as fh:
+        fh.write("".join("%d\n" % a for a in answers))
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
